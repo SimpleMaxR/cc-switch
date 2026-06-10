@@ -556,6 +556,7 @@ fn append_responses_input_as_chat_messages(
     let mut pending_tool_calls = Vec::new();
     let mut pending_reasoning: Option<String> = None;
     let mut last_assistant_index: Option<usize> = None;
+    let mut flushed_call_ids: Vec<String> = Vec::new();
 
     match input {
         Value::String(text) => {
@@ -572,6 +573,7 @@ fn append_responses_input_as_chat_messages(
                     &mut pending_tool_calls,
                     &mut pending_reasoning,
                     &mut last_assistant_index,
+                    &mut flushed_call_ids,
                     tool_context,
                 )?;
             }
@@ -583,6 +585,7 @@ fn append_responses_input_as_chat_messages(
                 &mut pending_tool_calls,
                 &mut pending_reasoning,
                 &mut last_assistant_index,
+                &mut flushed_call_ids,
                 tool_context,
             )?;
         }
@@ -594,6 +597,7 @@ fn append_responses_input_as_chat_messages(
         &mut pending_tool_calls,
         &mut pending_reasoning,
         &mut last_assistant_index,
+        &mut flushed_call_ids,
     );
     backfill_tool_call_reasoning_placeholders(messages);
     Ok(())
@@ -605,20 +609,28 @@ fn append_responses_item_as_chat_message(
     pending_tool_calls: &mut Vec<Value>,
     pending_reasoning: &mut Option<String>,
     last_assistant_index: &mut Option<usize>,
+    flushed_call_ids: &mut Vec<String>,
     tool_context: &CodexToolContext,
 ) -> Result<(), ProxyError> {
     let item_type = item.get("type").and_then(|v| v.as_str());
     match item_type {
         Some("function_call") => {
             append_unique_pending_reasoning(pending_reasoning, responses_item_reasoning_text(item));
-            pending_tool_calls.push(responses_function_call_to_chat_tool_call(
-                item,
-                tool_context,
-            ));
+            let tc = responses_function_call_to_chat_tool_call(item, tool_context);
+            // Skip tool calls with empty function names — they will cause downstream
+            // providers (e.g. CodeBuddy) to return 400 "Invalid request parameters".
+            let tc_name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+            if !tc_name.is_empty() {
+                pending_tool_calls.push(tc);
+            }
         }
         Some("custom_tool_call") => {
             append_unique_pending_reasoning(pending_reasoning, responses_item_reasoning_text(item));
-            pending_tool_calls.push(responses_custom_tool_call_to_chat_tool_call(item));
+            let tc = responses_custom_tool_call_to_chat_tool_call(item);
+            let tc_name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+            if !tc_name.is_empty() {
+                pending_tool_calls.push(tc);
+            }
         }
         Some("tool_search_call") => {
             append_unique_pending_reasoning(pending_reasoning, responses_item_reasoning_text(item));
@@ -630,8 +642,9 @@ fn append_responses_item_as_chat_message(
                 pending_tool_calls,
                 pending_reasoning,
                 last_assistant_index,
+                flushed_call_ids,
             );
-            let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let call_id = resolve_tool_output_call_id(item, flushed_call_ids);
             let output = match item.get("output") {
                 Some(Value::String(s)) => canonicalize_json_string_if_parseable(s),
                 Some(v) => canonical_json_string(v),
@@ -649,8 +662,9 @@ fn append_responses_item_as_chat_message(
                 pending_tool_calls,
                 pending_reasoning,
                 last_assistant_index,
+                flushed_call_ids,
             );
-            let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let call_id = resolve_tool_output_call_id(item, flushed_call_ids);
             let output = canonical_json_string(item);
             messages.push(json!({
                 "role": "tool",
@@ -672,6 +686,7 @@ fn append_responses_item_as_chat_message(
                 pending_tool_calls,
                 pending_reasoning,
                 last_assistant_index,
+                flushed_call_ids,
             );
             let role = item
                 .get("role")
@@ -700,6 +715,7 @@ fn append_responses_item_as_chat_message(
                 pending_tool_calls,
                 pending_reasoning,
                 last_assistant_index,
+                flushed_call_ids,
             );
             if item.get("role").is_some() || item.get("content").is_some() {
                 let message = responses_message_item_to_chat_message(item, pending_reasoning);
@@ -713,6 +729,7 @@ fn append_responses_item_as_chat_message(
                 pending_tool_calls,
                 pending_reasoning,
                 last_assistant_index,
+                flushed_call_ids,
             );
             if item.get("role").is_some() || item.get("content").is_some() {
                 let message = responses_message_item_to_chat_message(item, pending_reasoning);
@@ -730,9 +747,21 @@ fn flush_pending_tool_calls(
     pending_tool_calls: &mut Vec<Value>,
     pending_reasoning: &mut Option<String>,
     last_assistant_index: &mut Option<usize>,
+    flushed_call_ids: &mut Vec<String>,
 ) {
     if pending_tool_calls.is_empty() {
         return;
+    }
+
+    // Collect the tool_call IDs so that subsequent function_call_output items
+    // without a call_id can be matched by position.
+    flushed_call_ids.clear();
+    for tc in pending_tool_calls.iter() {
+        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                flushed_call_ids.push(id.to_string());
+            }
+        }
     }
 
     let mut message = json!({
@@ -743,6 +772,28 @@ fn flush_pending_tool_calls(
     attach_pending_reasoning_to_assistant(&mut message, pending_reasoning);
     *last_assistant_index = Some(messages.len());
     messages.push(message);
+}
+
+/// Resolve the `tool_call_id` for a tool output message.  If the item carries
+/// a non-empty `call_id`, use it directly.  Otherwise fall back to the first
+/// unused ID from the most recently flushed assistant `tool_calls` — this
+/// handles the case where Codex omits `call_id` on `function_call_output`.
+fn resolve_tool_output_call_id(item: &Value, flushed_call_ids: &mut Vec<String>) -> String {
+    let explicit = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !explicit.is_empty() {
+        // Consume the matching ID from the flushed queue if present.
+        let consumed = flushed_call_ids.iter().position(|id| id == explicit);
+        if let Some(pos) = consumed {
+            flushed_call_ids.remove(pos);
+        }
+        return explicit.to_string();
+    }
+    // No explicit call_id — take the first remaining flushed ID by position.
+    if !flushed_call_ids.is_empty() {
+        flushed_call_ids.remove(0)
+    } else {
+        generate_call_id()
+    }
 }
 
 fn responses_message_item_to_chat_message(
@@ -1142,15 +1193,33 @@ fn responses_function_tool_to_chat_tool(tool: &Value, chat_name: &str) -> Option
     }))
 }
 
-fn responses_function_call_to_chat_tool_call(
-    item: &Value,
-    tool_context: &CodexToolContext,
-) -> Value {
-    let call_id = item
+/// Extract a non-empty call_id from a Responses item, generating one if absent.
+fn extract_or_generate_call_id(item: &Value) -> String {
+    let raw = item
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if raw.is_empty() {
+        generate_call_id()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Generate a unique call_id for tool calls that lack one.
+fn generate_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("call_gen_{:08x}", n)
+}
+
+fn responses_function_call_to_chat_tool_call(
+    item: &Value,
+    tool_context: &CodexToolContext,
+) -> Value {
+    let call_id = extract_or_generate_call_id(item);
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let namespace = item.get("namespace").and_then(|v| v.as_str());
     let chat_name = tool_context.chat_name_for_response_function(name, namespace);
@@ -1167,11 +1236,7 @@ fn responses_function_call_to_chat_tool_call(
 }
 
 fn responses_custom_tool_call_to_chat_tool_call(item: &Value) -> Value {
-    let call_id = item
-        .get("call_id")
-        .or_else(|| item.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let call_id = extract_or_generate_call_id(item);
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let input = item.get("input").cloned().unwrap_or_else(|| json!(""));
 
@@ -1186,11 +1251,7 @@ fn responses_custom_tool_call_to_chat_tool_call(item: &Value) -> Value {
 }
 
 fn responses_tool_search_call_to_chat_tool_call(item: &Value) -> Value {
-    let call_id = item
-        .get("call_id")
-        .or_else(|| item.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let call_id = extract_or_generate_call_id(item);
     let arguments = item
         .get("arguments")
         .map(canonical_json_string)
